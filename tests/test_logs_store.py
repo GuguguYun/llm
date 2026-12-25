@@ -951,9 +951,8 @@ class TestPerTurnToolResolution:
 
 
 class TestListingQueries:
-    """A listing reads each kind of row once for all the turns it shows,
-    so its query count does not grow with the number of turns or with
-    the length of their conversations."""
+    """A listing reads each kind of row for all the turns it shows at
+    once - parts in batches - rather than once per turn or per message."""
 
     def log_turn(self, mock_model, db, prompt, conversation=None):
         tool = llm.Tool(name="lookup", description="Look it up", input_schema={})
