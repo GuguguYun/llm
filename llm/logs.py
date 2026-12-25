@@ -1332,9 +1332,9 @@ class _LogRowBuilder:
         """Read what build() needs for ``rows`` in a handful of queries.
 
         Every message on the rows' chains comes back from one recursive
-        query, their parts from one more, and the tools of every turn
-        with a payload to resolve from a third. build() then finds it all in
-        memory instead of reading each row's messages one at a time.
+        query, their parts from a second and the tools of every turn
+        with a payload to resolve from a third, so build() finds it all
+        in memory instead of reading each row's messages one at a time.
         """
         hashes = {
             hash_
