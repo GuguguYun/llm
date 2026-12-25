@@ -178,9 +178,27 @@ class LogStore:
         resolved text.
         """
         fragment_map = self._fragment_map(fragments)
+        messages = list(messages)
+        hashes = []
         tip = parent
         for message in messages:
-            tip = self._ensure_message(message, tip, fragment_map)
+            tip = message_hash(message, tip)
+            hashes.append(tip)
+        # A hash covers its parent, so once the newest stored message is
+        # found every message before it is stored too. Look for it from the
+        # tip down: a follow-up turn finds it after one or two lookups
+        # instead of checking the whole history one message at a time.
+        start = 0
+        for index in range(len(hashes) - 1, -1, -1):
+            if self.db.execute(
+                "select 1 from messages where hash = ?", [hashes[index]]
+            ).fetchone():
+                start = index + 1
+                break
+        parent_hash = hashes[start - 1] if start else parent
+        for message, hash in zip(messages[start:], hashes[start:]):
+            self._ensure_message(message, parent_hash, fragment_map, hash=hash)
+            parent_hash = hash
         return tip
 
     def _fragment_map(self, fragments) -> dict[str, int]:
@@ -198,9 +216,11 @@ class LogStore:
         message: Message,
         parent_hash: str | None,
         fragment_map: dict[str, int],
+        hash: str | None = None,
     ) -> str:
-        hash = message_hash(message, parent_hash)
-        if self.db["messages"].count_where("hash = ?", [hash]):
+        if hash is None:
+            hash = message_hash(message, parent_hash)
+        if self.db.execute("select 1 from messages where hash = ?", [hash]).fetchone():
             # Already stored - and because the hash covers the parent,
             # everything below it is stored too.
             return hash
@@ -296,15 +316,28 @@ class LogStore:
         """
         if tip is None:
             return []
-        rows = []
-        hash: str | None = tip
-        while hash is not None:
-            found = list(self.db.query("select * from messages where hash = ?", [hash]))
-            if not found:
-                raise KeyError(hash)
-            rows.append(found[0])
-            hash = found[0]["parent_hash"]
-        rows.reverse()
+        # One recursive query walks the parent links instead of one query
+        # per message.
+        rows = list(
+            self.db.query(
+                """
+                with recursive chain as (
+                    select messages.*, 0 as depth from messages where hash = :tip
+                    union all
+                    select messages.*, chain.depth + 1 from messages
+                    join chain on messages.hash = chain.parent_hash
+                )
+                select * from chain order by depth desc
+                """,
+                {"tip": tip},
+            )
+        )
+        if not rows:
+            raise KeyError(tip)
+        if rows[0]["parent_hash"] is not None:
+            # The chain is broken: the oldest row found names a parent
+            # that is not stored.
+            raise KeyError(rows[0]["parent_hash"])
         parts_by_message = self._load_parts([row["hash"] for row in rows])
         return [
             Message(
