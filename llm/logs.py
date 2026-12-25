@@ -190,9 +190,7 @@ class LogStore:
         # instead of checking the whole history one message at a time.
         start = 0
         for index in range(len(hashes) - 1, -1, -1):
-            if self.db.execute(
-                "select 1 from messages where hash = ?", [hashes[index]]
-            ).fetchone():
+            if self.db["messages"].count_where("hash = ?", [hashes[index]]):
                 start = index + 1
                 break
         parent_hash = hashes[start - 1] if start else parent
@@ -220,7 +218,7 @@ class LogStore:
     ) -> str:
         if hash is None:
             hash = message_hash(message, parent_hash)
-        if self.db.execute("select 1 from messages where hash = ?", [hash]).fetchone():
+        if self.db["messages"].count_where("hash = ?", [hash]):
             # Already stored - and because the hash covers the parent,
             # everything below it is stored too.
             return hash
