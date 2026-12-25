@@ -318,15 +318,17 @@ class LogStore:
     def _load_parts(self, message_hashes: list[str]) -> dict[str, list[Any]]:
         if not message_hashes:
             return {}
-        placeholders = ",".join("?" * len(message_hashes))
+        # Hashes go in as one JSON array, here and in the two lookups
+        # below, so a long chain or a whole listing never runs into
+        # SQLite's limit on bound parameters.
         part_rows = list(
             self.db.query(
-                f"""
+                """
                 select * from parts
-                where message_hash in ({placeholders})
+                where message_hash in (select value from json_each(?))
                 order by message_hash, position
                 """,
-                message_hashes,
+                [json.dumps(message_hashes)],
             )
         )
         # Rebuild each part's full dict from its columns: type from the
@@ -360,12 +362,12 @@ class LogStore:
         ids = sorted({id for payload in payloads for id in _fragment_ids(payload)})
         if not ids:
             return {}
-        placeholders = ",".join("?" * len(ids))
         return {
             row["id"]: row["content"]
             for row in self.db.query(
-                f"select id, content from fragments where id in ({placeholders})",
-                ids,
+                "select id, content from fragments"
+                " where id in (select value from json_each(?))",
+                [json.dumps(ids)],
             )
         }
 
@@ -373,11 +375,12 @@ class LogStore:
         ids = sorted({id for payload in payloads for id in _attachment_ids(payload)})
         if not ids:
             return {}
-        placeholders = ",".join("?" * len(ids))
         return {
             row["id"]: Attachment.from_row(row)
             for row in self.db.query(
-                f"select * from attachments where id in ({placeholders})", ids
+                "select * from attachments"
+                " where id in (select value from json_each(?))",
+                [json.dumps(ids)],
             )
         }
 
@@ -1209,10 +1212,6 @@ from turn_tools join tools on tools.id = turn_tools.tool_id
 where turn_tools.turn_id in (select value from json_each(:turn_ids))
 """
 
-# Message hashes per _load_parts call, well inside the 999 bound
-# parameters older SQLite builds allow.
-_PARTS_BATCH_SIZE = 500
-
 
 def _text_of(parts, kind) -> str:
     "Concatenated text of every part of ``kind`` in order."
@@ -1333,8 +1332,8 @@ class _LogRowBuilder:
         """Read what build() needs for ``rows`` in a handful of queries.
 
         Every message on the rows' chains comes back from one recursive
-        query, their parts in batches, and the tools of every turn with
-        a payload to resolve in one more. build() then finds it all in
+        query, their parts from one more, and the tools of every turn
+        with a payload to resolve from a third. build() then finds it all in
         memory instead of reading each row's messages one at a time.
         """
         hashes = {
@@ -1368,16 +1367,14 @@ class _LogRowBuilder:
                 )
 
     def _add_messages(self, message_rows: list[dict]) -> None:
-        "Build and remember the Message for each row, reading parts in batches."
-        for start in range(0, len(message_rows), _PARTS_BATCH_SIZE):
-            batch = message_rows[start : start + _PARTS_BATCH_SIZE]
-            parts_by_message = self.store._load_parts([row["hash"] for row in batch])
-            for row in batch:
-                self._messages[row["hash"]] = Message(
-                    role=row["role"],
-                    parts=parts_by_message.get(row["hash"], []),
-                    provider_metadata=_load(row["provider_metadata"]),
-                )
+        "Build and remember the Message for each row, their parts in one read."
+        parts_by_message = self.store._load_parts([row["hash"] for row in message_rows])
+        for row in message_rows:
+            self._messages[row["hash"]] = Message(
+                role=row["role"],
+                parts=parts_by_message.get(row["hash"], []),
+                provider_metadata=_load(row["provider_metadata"]),
+            )
 
     def _message_row(self, hash_: str) -> dict | None:
         "The messages row for ``hash_``, read at most once per builder."

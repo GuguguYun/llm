@@ -961,7 +961,7 @@ class TestListingQueries:
         mock_model.enqueue(["ok"])
         response = model.prompt(
             prompt,
-            fragments=["shared fragment"],
+            fragments=["shared fragment", f"fragment for {prompt}"],
             tools=[tool],
             tool_results=[
                 llm.ToolResult(name="lookup", output="found", tool_call_id="r1")
@@ -1011,13 +1011,17 @@ class TestListingQueries:
         for row in rows:
             assert batched[row["id"]] == log_row_extras(store, row)
 
-    def test_parts_are_read_in_batches(self, store, mock_model, monkeypatch):
+    def test_listing_needs_few_bound_parameters(self, store, mock_model):
+        # Older SQLite builds allow 999 bound parameters. A listing passes
+        # its hashes and ids as JSON arrays, so it works under far less.
         conversation = mock_model.conversation()
-        for i in range(4):
+        for i in range(8):
             self.log_turn(mock_model, store.db, f"turn {i}", conversation)
         expected = merged_log_rows(store)
-        monkeypatch.setattr(llm.logs, "_PARTS_BATCH_SIZE", 3)
-        assert merged_log_rows(store) == expected
+        store.db.conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 4)
+        rows = merged_log_rows(store)
+        assert rows == expected
+        assert log_rows_extras(store, rows).keys() == {row["id"] for row in rows}
 
 
 class TestRepeatedFragments:
