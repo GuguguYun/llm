@@ -140,6 +140,23 @@ def message_hash(message: Message, parent_hash: str | None) -> str:
     return content_hash({"parent": parent_hash, "message": d})
 
 
+# The chain ending at :tip, oldest message first, in one query rather
+# than one per message. The cross joins keep the walk in the outer loop,
+# so each step is a primary key lookup.
+LOAD_CHAIN_SQL = """
+with recursive chain(hash, depth) as (
+    select :tip, 0
+    union all
+    select messages.parent_hash, chain.depth + 1
+      from chain cross join messages on messages.hash = chain.hash
+     where messages.parent_hash is not null
+)
+select messages.*
+  from chain cross join messages on messages.hash = chain.hash
+ order by chain.depth desc
+"""
+
+
 class LogStore:
     """Read and write conversation history in a SQLite database.
 
@@ -178,10 +195,24 @@ class LogStore:
         resolved text.
         """
         fragment_map = self._fragment_map(fragments)
-        tip = parent
+        messages = list(messages)
+        hashes: list[str] = []
         for message in messages:
-            tip = self._ensure_message(message, tip, fragment_map)
-        return tip
+            hashes.append(message_hash(message, hashes[-1] if hashes else parent))
+        # Because a hash covers its parent, the newest message that is
+        # already stored vouches for every message before it. Look for it
+        # from the tip down: a follow-up turn finds it straight away
+        # instead of checking the whole history one message at a time.
+        stored = len(hashes)
+        while stored and not self.db["messages"].count_where(
+            "hash = ?", [hashes[stored - 1]]
+        ):
+            stored -= 1
+        parent_hash = hashes[stored - 1] if stored else parent
+        for message, hash in zip(messages[stored:], hashes[stored:]):
+            self._insert_message(message, hash, parent_hash, fragment_map)
+            parent_hash = hash
+        return hashes[-1] if hashes else parent
 
     def _fragment_map(self, fragments) -> dict[str, int]:
         "Map fragment content to its id, registering any that are new."
@@ -193,21 +224,17 @@ class LogStore:
             if str(fragment)
         }
 
-    def _ensure_message(
+    def _insert_message(
         self,
         message: Message,
+        hash: str,
         parent_hash: str | None,
         fragment_map: dict[str, int],
-    ) -> str:
-        hash = message_hash(message, parent_hash)
-        if self.db["messages"].count_where("hash = ?", [hash]):
-            # Already stored - and because the hash covers the parent,
-            # everything below it is stored too.
-            return hash
+    ) -> None:
         with self.db.atomic():
-            # Another writer can store the same hash between the check
-            # above and this insert. Insert-or-ignore settles who won,
-            # and only the winner writes the parts.
+            # Another writer can store the same hash between the check in
+            # ensure_chain and this insert. Insert-or-ignore settles who
+            # won, and only the winner writes the parts.
             cursor = self.db.execute(
                 "insert or ignore into messages"
                 " (hash, parent_hash, role, provider_metadata)"
@@ -217,7 +244,6 @@ class LogStore:
             if cursor.rowcount:
                 for position, part in enumerate(message.parts):
                     self._write_part(hash, position, part, fragment_map)
-        return hash
 
     def _write_part(
         self,
@@ -296,15 +322,12 @@ class LogStore:
         """
         if tip is None:
             return []
-        rows = []
-        hash: str | None = tip
-        while hash is not None:
-            found = list(self.db.query("select * from messages where hash = ?", [hash]))
-            if not found:
-                raise KeyError(hash)
-            rows.append(found[0])
-            hash = found[0]["parent_hash"]
-        rows.reverse()
+        rows = list(self.db.query(LOAD_CHAIN_SQL, {"tip": tip}))
+        if not rows:
+            raise KeyError(tip)
+        if rows[0]["parent_hash"] is not None:
+            # The oldest message found names a parent that is not stored.
+            raise KeyError(rows[0]["parent_hash"])
         parts_by_message = self._load_parts([row["hash"] for row in rows])
         return [
             Message(

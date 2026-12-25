@@ -394,6 +394,54 @@ class TestDedup:
         assert store.db["messages"].count == 4
 
 
+class TestChainQueries:
+    """Re-sending or reading a conversation costs the same few queries
+    however long its history is."""
+
+    def history(self, turns):
+        messages = []
+        for turn in range(turns):
+            messages += [llm.user(f"question {turn}"), llm.assistant(f"answer {turn}")]
+        return messages
+
+    def statements(self, store, fn):
+        statements = []
+        store.db.conn.set_trace_callback(statements.append)
+        try:
+            fn()
+        finally:
+            store.db.conn.set_trace_callback(None)
+        return len(statements)
+
+    def test_resending_a_longer_history_costs_the_same(self, store):
+        short, long = self.history(2), self.history(20)
+        store.ensure_chain(short)
+        store.ensure_chain(long)
+        short_count = self.statements(
+            store, lambda: store.ensure_chain(short + [llm.user("next")])
+        )
+        long_count = self.statements(
+            store, lambda: store.ensure_chain(long + [llm.user("next")])
+        )
+        assert long_count == short_count
+
+    def test_loading_a_longer_chain_costs_the_same(self, store):
+        short_tip = store.ensure_chain(self.history(2))
+        long_tip = store.ensure_chain(self.history(20))
+        short_count = self.statements(store, lambda: store.load_chain(short_tip))
+        long_count = self.statements(store, lambda: store.load_chain(long_tip))
+        assert long_count == short_count
+
+    def test_broken_chain_raises_for_the_missing_parent(self, store):
+        store.db.execute(
+            "insert into messages (hash, parent_hash, role)"
+            " values ('b2:orphan', 'b2:missing', 'user')"
+        )
+        with pytest.raises(KeyError) as excinfo:
+            store.load_chain("b2:orphan")
+        assert excinfo.value.args == ("b2:missing",)
+
+
 # ---- threads and forking ---------------------------------------------
 
 
